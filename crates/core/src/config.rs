@@ -185,6 +185,8 @@ pub struct Look {
 pub struct Bar {
     pub edge: Edge,
     pub order: Vec<Island>,
+    /// Visibility is separate from the stored position and the panel anchor.
+    pub main_button: bool,
     pub all_screens: bool,
     /// Only with a bar on every screen.
     pub apps_on: AppsOn,
@@ -204,11 +206,17 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_folders: Vec<crate::start::Folder>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
 }
 
 impl Bar {
+    pub fn show_pill(&self, expanded: bool, transient: bool) -> bool {
+        self.main_button || expanded || transient
+    }
+
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -341,6 +349,7 @@ impl Default for Bar {
         Self {
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            main_button: true,
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -355,6 +364,7 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            start_folders: vec![],
             tray_pins: vec![],
         }
     }
@@ -444,6 +454,7 @@ impl Config {
         self.home.notifications || self.alerts.in_pill || self.alerts.codes
     }
     pub fn repair(&mut self) {
+        self.bar.repair_folders();
         // A language this version does not have, from a newer one or a typo, follows the system.
         if crate::i18n::find(&self.general.language).is_none() {
             self.general.language = crate::i18n::AUTO.into();
@@ -480,6 +491,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hiding_the_main_button_keeps_its_position_and_expanded_panels() {
+        let mut c = Config::parse("[bar]\norder = ['status', 'apps', 'pill']");
+        assert!(c.bar.main_button);
+        let before = c.bar.order.clone();
+        c.bar.main_button = false;
+        let mut reread = Config::parse(&toml::to_string(&c).unwrap());
+        assert_eq!(reread.bar.order, before);
+        assert!(!reread.bar.show_pill(false, false));
+        assert!(reread.bar.show_pill(true, false));
+        assert!(reread.bar.show_pill(false, true));
+        reread.bar.main_button = true;
+        reread.repair();
+        assert_eq!(reread.bar.order, before);
+        assert!(reread.bar.show_pill(false, false));
+    }
+
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");

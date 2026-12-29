@@ -26,6 +26,7 @@ pub enum What {
     Island(Island),
     Home,
     Start,
+    Folder,
     Code,
     /// What was copied, to choose from.
     Clips,
@@ -102,6 +103,7 @@ pub enum Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     Search,
+    FolderName,
     Todo,
     Agenda,
     Timer,
@@ -163,6 +165,10 @@ pub enum Act {
     Pin(String),
     Unpin(String),
     StartPin(String, bool),
+    ToggleStartApps,
+    StartFolder(Option<u32>),
+    RenameFolder(u32),
+    ExtractPin(String, u32),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
@@ -227,7 +233,6 @@ pub enum Act {
     Autostart(bool),
     Claude(Claude),
     /// Ask for a new version now.
-    LookForUpdate,
     Update,
     ColorPicker,
     Quit,
@@ -421,6 +426,10 @@ pub struct State {
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
+    pub start_all: bool,
+    pub start_folder: Option<u32>,
+    pub start_dragging: bool,
+    pub start_drag_out: bool,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
@@ -504,6 +513,10 @@ impl State {
             drafts: Default::default(),
             field: None,
             results: vec![],
+            start_all: false,
+            start_folder: None,
+            start_dragging: false,
+            start_drag_out: false,
             clips: vec![],
             sort: Sort::All,
             selected: 0,

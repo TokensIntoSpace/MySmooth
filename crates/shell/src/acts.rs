@@ -79,6 +79,18 @@ impl App {
                 v.retain(|p| *p != id);
                 self.set(|c| c.bar.pins = Some(v));
             }
+            Act::ToggleStartApps if self.panel() == Some(&What::Start) => {
+                self.show_start_folder(None, false);
+                self.st.start_all = !self.st.start_all;
+                if self.st.start_all && self.st.cfg.search.recent {
+                    jobs::recent(&self.link);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::ToggleStartApps => {}
+            Act::StartFolder(id) => self.show_start_folder(id, false),
+            Act::RenameFolder(id) => self.show_start_folder(Some(id), true),
+            Act::ExtractPin(app, id) => self.move_start_pin(&app, smooth_core::start::Target::Out(id)),
             Act::StartPin(id, on) => {
                 let mut v = crate::views::start::pinned(&self.st);
                 v.retain(|p| *p != id);
@@ -398,7 +410,6 @@ impl App {
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
-            Act::LookForUpdate => self.look_for_update(),
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
                     self.st.update.stage = Stage::Fetching(0.0);
@@ -524,6 +535,34 @@ impl App {
         self.dirty |= topic::AGENDA;
     }
 
+    pub fn show_start_folder(&mut self, id: Option<u32>, rename: bool) {
+        if self.panel() != Some(&What::Start) {
+            return;
+        }
+        self.show_focus(None);
+        self.set_field(Some(Field::Search));
+        let name = id.and_then(|i| self.st.cfg.bar.folder(i)).map(|f| f.name.clone());
+        self.st.start_folder = id.filter(|_| name.is_some());
+        if let Some(name) = name {
+            let mut t = TextBox::new(&name);
+            if rename {
+                t.select_all();
+                self.set_field(Some(Field::FolderName));
+            }
+            self.st.drafts.insert(Field::FolderName, t);
+        }
+        self.dirty |= topic::VIEW | topic::EDIT;
+    }
+
+    pub fn move_start_pin(&mut self, app: &str, target: smooth_core::start::Target) {
+        let inherited = self.st.pins().to_vec();
+        let mut changed = false;
+        self.set(|c| changed = c.bar.drop_start(&inherited, app, &target, tr("Folder")));
+        if changed && matches!(target, smooth_core::start::Target::Out(_) | smooth_core::start::Target::OutAt(..)) {
+            self.show_start_folder(None, false);
+        }
+    }
+
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
         let text = self.st.draft(f).trim().to_string();
@@ -533,6 +572,7 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::FolderName => self.set_field(Some(Field::Search)),
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.
@@ -615,6 +655,14 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
+            Field::FolderName => {
+                if let Some(id) = self.st.start_folder {
+                    self.set(|c| c.bar.rename_folder(id, &t));
+                    if let Some(folder) = self.st.cfg.bar.folder(id) {
+                        self.st.drafts.insert(f, TextBox::new(&folder.name));
+                    }
+                }
+            }
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {

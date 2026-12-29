@@ -15,6 +15,7 @@ pub mod quickadd;
 pub mod release;
 pub mod removal;
 pub mod search;
+pub mod start;
 pub mod stash;
 pub mod store;
 pub mod tasks;
@@ -25,4 +26,5 @@ pub mod usage;
 pub use smooth_shapes::{color, geom, rect, Rect};
 
 /// The one place the product name lives.
-pub const APP: &str = "Smooth";
+pub const APP: &str = "MySmooth";
+pub const EDITION: &str = "MySmooth v1.3";

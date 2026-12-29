@@ -45,10 +45,17 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        Self::make(gfx, backdrop, scale, strength, false)
+    }
+    pub fn folder(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+        Self::make(gfx, backdrop, scale, strength, true)
+    }
+    fn make(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, folder: bool) -> Result<GlassStyle> {
+        let (extent, radius) = if folder { (29.0, 28.0) } else { (34.0, 22.0) };
+        let (reach, corner) = ((extent * scale).round(), (radius * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
+        let px = shadow_pixels(n, reach, corner, strength, folder);
         let layer = gfx.layer()?;
         layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         layer.stretch()?;
@@ -59,7 +66,7 @@ impl GlassStyle {
     }
 }
 
-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, folder: bool) -> Vec<u8> {
     let half = n as f32 / 2.0;
     let edge = half - reach;
     let mut out = Vec::with_capacity((n * n * 4) as usize);
@@ -71,7 +78,14 @@ fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
             // A wide soft fall-off plus a tight contact shadow.
             let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
             let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+            let opacity = if folder {
+                // A gentler contact edge and a continuous Gaussian falloff over the glass below.
+                let t = (d.max(0.0) / reach).min(1.0);
+                0.33 * (-5.8 * t * t).exp() + 0.075 * (1.0 - t).powi(5)
+            } else {
+                soft + tight
+            };
+            let a = (opacity * strength).clamp(0.0, 1.0);
             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
     }
@@ -368,14 +382,26 @@ impl Glass {
     }
     /// Fade and scale in from the point nearest its owner.
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> Result<()> {
+        self.pop_from(from, 0.93, time)
+    }
+    /// Scale from a specific control in screen coordinates.
+    pub fn pop_from(&self, from: (f32, f32), scale: f32, time: Duration) -> Result<()> {
         self.show()?;
         if time.is_zero() {
             return Ok(());
         }
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
-        zoom(&self.root, Some(0.93), 1.0, time)
+        zoom(&self.root, Some(scale), 1.0, time)
     }
+    pub fn open_folder(&self, from: (f32, f32), motion: smooth_motion::Motion) -> Result<()> {
+        self.show()?;
+        let Some(spring) = motion.folder() else { return Ok(()) };
+        self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
+        fade(&self.root, Some(0.0), 1.0, motion.content_in().mul_f32(1.35), Duration::ZERO)?;
+        scale(&self.root, Some(0.56), 1.0, Some(spring), Duration::ZERO)
+    }
+
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();

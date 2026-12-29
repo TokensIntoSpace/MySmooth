@@ -99,6 +99,24 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-all" => {
+            st.start_all = true;
+            What::Start
+        }
+        "start-folders" | "start-folder-open" | "start-folder-drag" => {
+            use smooth_core::start::Target;
+            let pins = st.pins().to_vec();
+            st.cfg.bar.drop_start(&pins, &pins[2], &Target::App(pins[1].clone()), tr("Folder"));
+            for app in &pins[3..5] {
+                st.cfg.bar.drop_start(&pins, app, &Target::Into(1), tr("Folder"));
+            }
+            if name != "start-folders" {
+                st.start_folder = Some(1);
+                st.start_dragging = name == "start-folder-drag";
+                st.drafts.insert(Field::FolderName, TextBox::new(tr("Folder")));
+            }
+            What::Start
+        }
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
             st.field = Some(Field::Search);
@@ -452,11 +470,13 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let popup = (list.first() == Some(&What::Start) && st.start_folder.is_some()).then(|| views::start::folder_size(st));
+    let extra = popup.map_or(0.0, |(_, h)| (h - 92.0).max(0.0));
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
-            (s.0 + 80.0, s.1 + 80.0)
+            (s.0 + 80.0, s.1 + 80.0 + extra)
         }
     };
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -476,9 +496,34 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
                 }
             }
             Some(x) => {
-                let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
+                let r = rect(40.0, 40.0 + extra, w - 80.0, h - 80.0 - extra);
                 glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                let out = view(p, st, ctx, x, r);
+                if let (Some(size), Some((body, _))) = (popup, out.body) {
+                    let cells = body.offset(r.x, r.y);
+                    let count = st.cfg.bar.start_tiles(st.pins()).len();
+                    // The example folder takes the second slot in the first row.
+                    let cell = |i: usize| {
+                        let width = cells.w / smooth_core::start::COLS as f32;
+                        let (_, q) = smooth_core::start::pin_cell(count, cells.w, (i as f32 + 0.5) * width, smooth_core::start::PIN_LABEL + 1.0).unwrap();
+                        q.offset(cells.x, cells.y)
+                    };
+                    if st.start_dragging {
+                        let target = cell(count.min(5));
+                        p.stroke(target, 14.0, 2.0, st.pal.accent);
+                        if let Some(app) = st.cfg.bar.folder(1).and_then(|f| f.apps.first()) {
+                            let icon = target.center(46.0, 46.0);
+                            p.fill(icon, 13.0, st.pal.raised);
+                            p.stroke(icon, 13.0, 1.5, st.pal.accent);
+                            views::start::app_picture(&Ui::new(p, st, ctx), app, icon.center(32.0, 32.0));
+                        }
+                    } else {
+                        let q = smooth_core::start::folder_bounds(cell(1), size, (w, h));
+                        p.fill(q, views::radius(&What::Folder, q.h), st.pal.raised);
+                        glass(p, st, q, views::radius(&What::Folder, q.h));
+                        view(p, st, ctx, &What::Folder, q);
+                    }
+                }
             }
         }
     })?;

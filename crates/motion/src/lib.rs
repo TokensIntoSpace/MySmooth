@@ -183,6 +183,14 @@ impl Motion {
     pub fn follow(&self) -> Option<Spring> {
         self.spring(22.0, 0.82)
     }
+    /// Opening a folder has a slightly longer, soft landing.
+    pub fn folder(&self) -> Option<Spring> {
+        self.spring(15.8, 0.81)
+    }
+    /// Make room while following the cursor, without a pronounced rebound.
+    pub fn reorder(&self) -> Option<Spring> {
+        self.spring(20.5, 0.79)
+    }
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
     }
@@ -289,6 +297,27 @@ mod tests {
         a.go(mid, 20.0, Some(Spring::new(19.0, 1.0)));
         let (x2, v2) = a.at(mid);
         assert!((x - x2).abs() < 1e-3 && (v - v2).abs() < 1e-2 && v > 0.0);
+    }
+
+    #[test]
+    fn opening_and_shifting_use_the_same_accessibility_and_speed_controls() {
+        let m = Motion::default();
+        let opening = m.folder().unwrap();
+        let shift = m.reorder().unwrap();
+        assert!(opening.omega < shift.omega);
+        let (x, _) = opening.sample(0.56, 0.0, 1.0, 0.175);
+        assert!(x > 0.85 && x < 0.99);
+        for s in [opening, shift] {
+            assert!(s.overshoot() < 0.035);
+            assert!((s.sample(0.0, 0.0, 1.0, 0.5).0 - 1.0).abs() < 0.01);
+        }
+        let relaxed = Motion { speed: Speed::Relaxed, ..m };
+        assert!(relaxed.folder().unwrap().omega < opening.omega);
+        let reduced = Motion { reduced: true, ..m };
+        assert!(reduced.folder().is_none() && reduced.reorder().is_none());
+        let calm = Motion { style: Style::Calm, ..m };
+        assert_eq!(calm.folder().unwrap().overshoot(), 0.0);
+        assert_eq!(calm.reorder().unwrap().overshoot(), 0.0);
     }
 
     #[test]

@@ -18,7 +18,10 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
-    let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
+    let expanded = grown.is_some_and(|(owner, _)| owner == Island::Pill);
+    let transient = !st.cfg.bar.main_button && matches!(st.pill(), crate::state::Pill::Toast | crate::state::Pill::Volume | crate::state::Pill::Code | crate::state::Pill::Shot);
+    let show_pill = st.cfg.bar.show_pill(expanded, transient);
+    let mut items: Vec<_> = order.iter().filter(|i| **i != Island::Pill || show_pill).map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // The apps take what the others leave.
@@ -118,6 +121,27 @@ mod tests {
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
     }
+    #[test]
+    fn hiding_the_greeting_frees_its_space_and_still_allows_start() {
+        let sh = shared();
+        for (w, h) in [(1366.0, 768.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let (mut ctx, mut st) = screen(w, h);
+            st.cfg.bar.order = vec![Island::Status, Island::Pill, Island::Apps];
+            let original = islands(&st, &sh, &mut ctx, None);
+            st.cfg.bar.main_button = false;
+            let closed = islands(&st, &sh, &mut ctx, None);
+            assert_eq!(closed.len(), 2);
+            assert_eq!(closed[0].0, Island::Status);
+            assert_eq!(closed[1].0, Island::Apps);
+            assert!((closed[1].1.x - closed[0].1.right() - GAP).abs() < 0.1);
+            let open = islands(&st, &sh, &mut ctx, Some((Island::Pill, (640.0, 410.0))));
+            assert!(open.iter().any(|(i, r)| *i == Island::Pill && r.w == 640.0));
+            assert_eq!(islands(&st, &sh, &mut ctx, None), closed);
+            st.cfg.bar.main_button = true;
+            assert_eq!(islands(&st, &sh, &mut ctx, None), original);
+        }
+    }
+
     #[test]
     fn tray_only_takes_space_for_visible_pins() {
         let sh = shared();

@@ -1,6 +1,6 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
-use crate::state::{Field, State, What};
+use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
@@ -9,6 +9,7 @@ use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
 use smooth_core::config::Edge;
+use smooth_core::start::{Pin, Shift};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
@@ -55,11 +56,119 @@ pub enum Place {
     Body(usize),
 }
 
+/// Keep icon and caption together on the compositor. Hit testing continues
+/// to use the stable grid even as a neighbour springs across a row boundary.
+struct PinVisual {
+    layer: Layer,
+    at: Option<(f32, f32)>,
+    hidden: bool,
+}
+#[derive(Default)]
+struct PinBoard {
+    cells: Vec<(Pin, Rect)>,
+    live: HashMap<Pin, PinVisual>,
+    shift: Shift,
+}
+impl PinBoard {
+    fn sync(&mut self, cx: &Cx, host: &ContainerVisual, out: &Out, scroll: f32, height: f32, again: bool) -> Result<()> {
+        if !cx.st.start_dragging {
+            self.shift = Shift::default();
+        }
+        if again || self.cells.is_empty() {
+            self.cells = out
+                .spots
+                .iter()
+                .filter_map(|s| {
+                    let key = match &s.act {
+                        Act::StartFolder(Some(id)) => Pin::Folder(*id),
+                        Act::Launch(id) if s.drag.as_ref() == Some(id) => Pin::App(id.clone()),
+                        _ => return None,
+                    };
+                    Some((key, s.r))
+                })
+                .collect();
+        }
+        let kids = host.Children()?;
+        let mut old = std::mem::take(&mut self.live);
+        let margin = smooth_core::start::TILE * 1.5;
+        for (key, r) in &self.cells {
+            if r.bottom() < scroll - margin || r.y > scroll + height + margin {
+                continue;
+            }
+            let mut fresh = false;
+            let pin = if let Some(v) = old.remove(key) {
+                v
+            } else {
+                fresh = true;
+                let layer = cx.gfx.layer()?;
+                kids.InsertAtTop(&layer.visual)?;
+                PinVisual { layer, at: None, hidden: false }
+            };
+            if again || fresh {
+                pin.layer.paint(r.w, r.h, cx.scale, |p| {
+                    let ui = Ui::new(p, cx.st, cx.ctx);
+                    views::start::pin_pixels(&ui, key, rect(0.0, 0.0, r.w, r.h));
+                })?;
+                pin.layer.visual.SetCenterPoint(Vector3 { X: r.w * cx.scale / 2.0, Y: r.h * cx.scale / 2.0, Z: 0.0 })?;
+            }
+            self.live.insert(key.clone(), pin);
+        }
+        for (_, v) in old {
+            kids.Remove(&v.layer.visual)?;
+        }
+        self.place(cx)
+    }
+    fn place(&mut self, cx: &Cx) -> Result<()> {
+        for (i, (key, _)) in self.cells.iter().enumerate() {
+            let Some(pin) = self.live.get_mut(key) else { continue };
+            let visual = &pin.layer.visual;
+            let cell = self.shift.slot(i).and_then(|j| {
+                if let Some((_, r)) = self.cells.get(j) {
+                    return Some(*r);
+                }
+                // An incoming icon may add a new cell in the last, partial row.
+                // Full rows grow only on drop, so the target cannot move mid-gesture.
+                let last = self.cells.last()?.1;
+                (self.shift.from.is_none() && j == self.cells.len() && !j.is_multiple_of(smooth_core::start::COLS)).then(|| last.offset(last.w + 8.0, 0.0))
+            });
+            let Some(r) = cell else {
+                if !pin.hidden {
+                    fade(visual, None, 0.0, cx.motion.content_out(), Duration::ZERO)?;
+                    pin.hidden = true;
+                }
+                continue;
+            };
+            let at = ((r.x * cx.scale).round(), (r.y * cx.scale).round());
+            if pin.at != Some(at) {
+                let spring = if pin.at.is_some() && !pin.hidden { cx.motion.reorder() } else { None };
+                // Wrap in from the edge rather than flying across the other columns.
+                let wrap = pin.at.filter(|(x, y)| spring.is_some() && (*x - at.0).abs() > r.w * cx.scale * 1.6 && (*y - at.1).abs() > 1.0);
+                if let Some((_, old_y)) = wrap {
+                    let direction = (at.1 - old_y).signum();
+                    go(visual, h!("Offset.X"), Some(at.0 - direction * r.w * cx.scale * 0.68), at.0, spring, Duration::ZERO)?;
+                    go(visual, h!("Offset.Y"), Some(at.1 - direction * r.h * cx.scale * 0.14), at.1, spring, Duration::ZERO)?;
+                    fade(visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                } else {
+                    glide(visual, at.0, at.1, spring)?;
+                }
+                pin.at = Some(at);
+            }
+            if pin.hidden {
+                fade(visual, None, 1.0, cx.motion.content_in(), Duration::ZERO)?;
+                scale(visual, Some(0.84), 1.0, cx.motion.reorder(), Duration::ZERO)?;
+                pin.hidden = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
+    pins: Option<PinBoard>,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -89,7 +198,7 @@ impl Body {
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), pins: None, hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -119,6 +228,7 @@ impl Body {
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    ui.separate_pins = matches!(w, What::Start | What::Folder);
                     views::body(&mut ui, w);
                     *out = ui.out;
                 })
@@ -131,6 +241,9 @@ impl Body {
                 }
                 kids.InsertAtBottom(&l.visual)?;
             }
+        }
+        if matches!(w, What::Start | What::Folder) {
+            self.pins.get_or_insert_with(PinBoard::default).sync(cx, &self.scroller, &self.out, self.scroll, self.area.h, again)?;
         }
         match self.out.ring {
             Some((r, q)) => {
@@ -337,6 +450,12 @@ impl Page {
                     } else if let Some(old) = was {
                         self.drop_part(&old.clip);
                         b.scroll = old.scroll.clamp(0.0, b.limit());
+                        if matches!(w, What::Start) && cx.st.start_all && old.out.spots.iter().all(|p| !matches!(p.act, crate::state::Act::ToggleStartApps)) && total > old.total {
+                            // Make the first apps visible even if the pins previously filled the screen.
+                            let button = views::start::pins_and_button(cx.st);
+                            let room = (b.area.h - 62.0).clamp(0.0, 2.0 * smooth_core::start::TILE);
+                            b.scroll = (button + room - b.area.h).max(b.scroll).min(b.limit());
+                        }
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
                     }
                     // It must be in its place before it is seen for the first time.
@@ -667,6 +786,45 @@ impl Page {
         })
     }
 
+    pub fn preview_pins(&mut self, cx: &Cx, shift: Shift) -> Result<()> {
+        if let Some(board) = self.body.as_mut().and_then(|b| b.pins.as_mut()) {
+            if board.shift != shift {
+                board.shift = shift;
+                board.place(cx)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pin_index(&self, key: &Pin) -> Option<usize> {
+        self.body.as_ref()?.pins.as_ref()?.cells.iter().position(|(k, _)| k == key)
+    }
+
+    pub fn app_drop(&self, item: &Pin, x: f32, y: f32) -> Option<(smooth_core::start::Target, Rect, usize)> {
+        use smooth_core::start::{app_drop, pin_cell, Target};
+        let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
+        let board = b.pins.as_ref()?;
+        let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
+        pin_cell(board.cells.len(), b.area.w, x, y)?;
+        let from = self.pin_index(item)?;
+        let gap = board.shift.to.filter(|&i| i < board.cells.len() && board.shift.from == Some(from)).unwrap_or(from);
+        let (target, r) = app_drop(&board.cells, from, gap, x, y);
+        let gap = if let Target::Reorder(i) = target { i } else { gap };
+        Some((target, r.offset(b.area.x, b.area.y - b.scroll), gap))
+    }
+
+    /// Map a point in the clipped viewport to an unmoving cell and back.
+    pub fn pin_cell(&self, cols: usize, top: f32, append: bool, x: f32, y: f32) -> Option<(usize, Rect, Option<&Pin>)> {
+        let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
+        let cells = &b.pins.as_ref()?.cells;
+        let (index, r) = smooth_core::start::grid_cell(cells.len(), cols, top, b.area.w, x - b.area.x, y - b.area.y + b.scroll, append)?;
+        let mut cell = r.offset(b.area.x, b.area.y - b.scroll);
+        let bottom = cell.bottom().min(b.area.bottom());
+        cell.y = cell.y.max(b.area.y);
+        cell.h = (bottom - cell.y).max(0.0);
+        Some((index, cell, cells.get(index).map(|p| &p.0)))
+    }
+
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
@@ -793,7 +951,7 @@ impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
-        if matches!(what, What::Menu(_)) {
+        if matches!(what, What::Menu(_) | What::Folder) {
             glass.over()?;
         }
         glass.style(style, &cx.st.pal)?;

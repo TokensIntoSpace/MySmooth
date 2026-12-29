@@ -247,7 +247,21 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let path = file("config.toml");
+        let mut cfg = Config::load(&path);
+        // A fork owns a separate profile. Never open the old one for writing,
+        // even when it contains malformed TOML (Config::load can rename it).
+        if !path.exists() && std::env::var_os("SMOOTH_HOME").is_none() {
+            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+                if let Ok(text) = std::fs::read_to_string(std::path::PathBuf::from(base).join("Smooth").join("config.toml")) {
+                    let old = Config::parse(&text).bar;
+                    cfg.bar.start_pins = old.start_pins.or(old.pins);
+                    cfg.bar.icons = old.icons;
+                }
+            }
+        }
+        // No release channel exists for this private build.
+        cfg.general.updates = false;
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -1276,6 +1290,8 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        self.st.start_dragging = false;
+        self.st.start_drag_out = false;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -1384,8 +1400,12 @@ impl App {
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
+        let mut folders = st.cfg.bar.start_folders.clone();
+        for f in &mut folders {
+            f.apps = mend(&f.apps);
+        }
         st.taskbar_pins = mend(&st.taskbar_pins);
-        self.set(|c| (c.bar.pins, c.bar.start_pins) = (bar, start));
+        self.set(|c| (c.bar.pins, c.bar.start_pins, c.bar.start_folders) = (bar, start, folders));
     }
 
     /// Read the list of windows and match them with apps.
@@ -1618,6 +1638,10 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        if matches!(self.grab, crate::input::Grab::Start { .. }) {
+            win::capture(None);
+            self.let_go();
+        }
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -1629,7 +1653,8 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
-            What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
+            What::Start if self.st.cfg.bar.floating_panels || !self.st.cfg.bar.main_button => Island::Apps,
+            _ if !self.st.cfg.bar.main_button && crate::overlay::panel_owner(&what) == Some(Island::Pill) => Island::Status,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
@@ -1696,13 +1721,14 @@ impl App {
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                self.st.start_all = false;
+                self.st.start_folder = None;
+                self.st.start_dragging = false;
+                self.st.start_drag_out = false;
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
-                if self.st.cfg.search.recent {
-                    jobs::recent(&self.link);
-                }
             }
             What::Clips => self.open_clips(),
             What::Home => {
@@ -1747,6 +1773,10 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        if matches!(self.grab, crate::input::Grab::Start { .. }) {
+            win::capture(None);
+            self.let_go();
+        }
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -1756,6 +1786,10 @@ impl App {
         }
         self.commit_field();
         self.set_field(None);
+        if p.what == What::Start {
+            self.st.start_all = false;
+            self.st.start_folder = None;
+        }
         self.forget_password();
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
@@ -2172,6 +2206,12 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
             self.windows();
+        }
+        if self.st.start_folder.is_some_and(|id| now.bar.folder(id).is_none()) {
+            self.st.start_folder = None;
+            if self.st.field == Some(Field::FolderName) {
+                self.st.field = Some(Field::Search);
+            }
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
